@@ -92,6 +92,7 @@ def create_checkout_session():
             success_url = f"https://ultimateprepperguide.org/?success=true&email={data.get('email', '')}",
             cancel_url='https://ultimateprepperguide.org/?canceled=true', 
             customer_email=data.get('email'),
+            payment_intent_data={'receipt_email': data.get('email')},
             metadata={
                 'scenario': data.get('scenario'),
                 'email': data.get('email'),
@@ -127,24 +128,34 @@ def stripe_webhook():
     if event['type'] == 'checkout.session.completed':
         session = event['data']['object']
         
-        # Get metadata
-        pdf_path = session['metadata'].get('pdf_path')
         email = session['metadata'].get('email')
-        scenario = session['metadata'].get('scenario')
-        
-        # Send email with PDF
-        if pdf_path and email and os.path.exists(pdf_path):
-            send_email_with_pdf(
-                to_email=email,
-                user_data=session['metadata'],
-                pdf_path=pdf_path
-            )
-            
-            # Clean up PDF after sending
+        scenario = session['metadata'].get('scenario', 'guide')
+
+        if email:
             try:
-                os.remove(pdf_path)
-            except:
-                pass
+                from survival_pdf_lib import generate_survival_pdf
+                user_data = {
+                    'email': email,
+                    'scenario': scenario,
+                    'location': session['metadata'].get('location', ''),
+                    'householdSize': session['metadata'].get('household_size', '1'),
+                    'climate': session['metadata'].get('climate', ''),
+                    'experience': session['metadata'].get('experience', ''),
+                    'considerations': session['metadata'].get('considerations', ''),
+                    'supplies': session['metadata'].get('supplies', ''),
+                }
+                pdf_filename = f"ultimate_prepper_{scenario.replace(' ', '_').lower()}_{datetime.now().strftime('%Y%m%d%H%M%S')}.pdf"
+                pdf_path = os.path.join('/tmp', pdf_filename)
+                generate_survival_pdf(user_data, pdf_path)
+                send_email_with_pdf(to_email=email, user_data=user_data, pdf_path=pdf_path)
+                print(f"✓ Webhook: PDF generated and emailed to {email}")
+                try:
+                    os.remove(pdf_path)
+                except:
+                    pass
+            except Exception as e:
+                print(f"✗ Webhook error for {email}: {e}")
+                return jsonify({'error': str(e)}), 500
     
     return jsonify({'status': 'success'})
 
