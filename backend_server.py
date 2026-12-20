@@ -127,8 +127,9 @@ def stripe_webhook():
     if event['type'] == 'checkout.session.completed':
         session = event['data']['object']
         
-        email = session['metadata'].get('email')
-        scenario = session['metadata'].get('scenario', 'guide')
+        metadata = dict(session['metadata'])
+        email = metadata.get('email')
+        scenario = metadata.get('scenario', 'guide')
 
         if email:
             try:
@@ -136,12 +137,12 @@ def stripe_webhook():
                 user_data = {
                     'email': email,
                     'scenario': scenario,
-                    'location': session['metadata'].get('location', ''),
-                    'householdSize': session['metadata'].get('household_size', '1'),
-                    'climate': session['metadata'].get('climate', ''),
-                    'experience': session['metadata'].get('experience', ''),
-                    'considerations': session['metadata'].get('considerations', ''),
-                    'supplies': session['metadata'].get('supplies', ''),
+                    'location': metadata.get('location', ''),
+                    'householdSize': metadata.get('household_size', '1'),
+                    'climate': metadata.get('climate', ''),
+                    'experience': metadata.get('experience', ''),
+                    'considerations': metadata.get('considerations', ''),
+                    'supplies': metadata.get('supplies', ''),
                 }
                 pdf_filename = f"ultimate_prepper_{scenario.replace(' ', '_').lower()}_{datetime.now().strftime('%Y%m%d%H%M%S')}.pdf"
                 pdf_path = os.path.join('/tmp', pdf_filename)
