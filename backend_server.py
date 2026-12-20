@@ -295,12 +295,39 @@ The Ultimate Prepper Team
         part.add_header('Content-Disposition', f'attachment; filename={os.path.basename(pdf_path)}')
         msg.attach(part)
     
-    # Send email
-    server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
-    server.starttls()
-    server.login(SMTP_USERNAME, SMTP_PASSWORD)
-    server.sendmail(FROM_EMAIL, to_email, msg.as_string())
-    server.quit()
+    # Send email via SendGrid HTTP API (Render free tier blocks SMTP ports)
+    sendgrid_key = os.getenv("SENDGRID_API_KEY") or SMTP_PASSWORD
+    if sendgrid_key:
+        import base64
+        import requests
+        with open(pdf_path, 'rb') as f:
+            pdf_b64 = base64.b64encode(f.read()).decode()
+        payload = {
+            'personalizations': [{'to': [{'email': to_email}]}],
+            'from': {'email': FROM_EMAIL},
+            'subject': msg['Subject'],
+            'content': [{'type': 'text/plain', 'value': body}],
+            'attachments': [{
+                'content': pdf_b64,
+                'filename': os.path.basename(pdf_path),
+                'type': 'application/pdf',
+                'disposition': 'attachment',
+            }],
+        }
+        resp = requests.post(
+            'https://api.sendgrid.com/v3/mail/send',
+            headers={'Authorization': f'Bearer {sendgrid_key}', 'Content-Type': 'application/json'},
+            json=payload,
+            timeout=30,
+        )
+        if resp.status_code not in (200, 202):
+            raise Exception(f"SendGrid API error {resp.status_code}: {resp.text[:500]}")
+    else:
+        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
+        server.starttls()
+        server.login(SMTP_USERNAME, SMTP_PASSWORD)
+        server.sendmail(FROM_EMAIL, to_email, msg.as_string())
+        server.quit()
     print(f"Email sent successfully to {to_email}")
 
 if __name__ == "__main__":
