@@ -127,7 +127,7 @@ def stripe_webhook():
     if event['type'] == 'checkout.session.completed':
         session = event['data']['object']
         
-        metadata = dict(session['metadata'])
+        metadata = session['metadata'].to_dict()
         email = metadata.get('email')
         scenario = metadata.get('scenario', 'guide')
 
