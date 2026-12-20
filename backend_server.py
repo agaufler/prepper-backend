@@ -53,27 +53,10 @@ def create_checkout_session():
     try:
         data = request.json
         
-        # Import survival_pdf_lib for PDF generation
-        from survival_pdf_lib import generate_survival_pdf
-        
-        # Generate PDF first
-        pdf_filename = f"ultimate_prepper_{data.get('scenario', 'guide').replace(' ', '_').lower()}_{datetime.now().strftime('%Y%m%d%H%M%S')}.pdf"
-        pdf_path = os.path.join('/tmp', pdf_filename)
-        generate_survival_pdf(data, pdf_path)
-        
-        # Send email immediately with PDF (for test mode simplicity)
-        # In production, this would be done via webhook after payment confirmation
-        try:
-            send_email_with_pdf(
-                to_email=data.get('email'),
-                user_data=data,
-                pdf_path=pdf_path
-            )
-            print(f"✓ Email sent to {data.get('email')}")
-        except Exception as e:
-            print(f"✗ Email error: {e}")
-            # Continue anyway - don't block checkout
-        
+        # Do NOT generate/send the PDF here: that sent a free copy before
+        # payment and a second copy from the webhook. Delivery happens
+        # only in the checkout.session.completed webhook below.
+
         # Create Checkout Session
         session = stripe.checkout.Session.create(
             line_items=[{
@@ -97,7 +80,6 @@ def create_checkout_session():
                 'email': data.get('email'),
                 'location': data.get('location'),
                 'household_size': data.get('householdSize'),
-                'pdf_path': pdf_path
             }
         )
         
@@ -126,7 +108,20 @@ def stripe_webhook():
     # Handle successful payment
     if event['type'] == 'checkout.session.completed':
         session = event['data']['object']
-        
+        session_id = session['id']
+
+        # Stripe retries webhooks; never email the PDF twice for one
+        # purchase. The event payload is a snapshot, so re-read the
+        # session to see the delivered flag set by an earlier attempt.
+        try:
+            fresh = stripe.checkout.Session.retrieve(session_id)
+            fresh_metadata = fresh['metadata'].to_dict() if fresh['metadata'] else {}
+        except Exception:
+            fresh_metadata = {}
+        if fresh_metadata.get('pdf_delivered') == '1':
+            print(f"✓ Webhook: PDF already delivered for {session_id}, skipping")
+            return jsonify({'status': 'success', 'duplicate': True})
+
         metadata = session['metadata'].to_dict()
         email = metadata.get('email')
         scenario = metadata.get('scenario', 'guide')
@@ -144,11 +139,24 @@ def stripe_webhook():
                     'considerations': metadata.get('considerations', ''),
                     'supplies': metadata.get('supplies', ''),
                 }
-                pdf_filename = f"ultimate_prepper_{scenario.replace(' ', '_').lower()}_{datetime.now().strftime('%Y%m%d%H%M%S')}.pdf"
+                pdf_filename = f"ultimate_prepper_{scenario.replace(' ', '_').lower()}.pdf"
                 pdf_path = os.path.join('/tmp', pdf_filename)
                 generate_survival_pdf(user_data, pdf_path)
-                send_email_with_pdf(to_email=email, user_data=user_data, pdf_path=pdf_path)
+                try:
+                    send_email_with_pdf(to_email=email, user_data=user_data,
+                                        pdf_path=pdf_path,
+                                        idempotency_key=f"pdf-delivery/{session_id}")
+                except DuplicateDelivery:
+                    print(f"✓ Webhook: duplicate delivery suppressed for {session_id}")
+                    return jsonify({'status': 'success', 'duplicate': True})
                 print(f"✓ Webhook: PDF generated and emailed to {email}")
+                # Mark delivered on the session so webhook retries skip.
+                try:
+                    stripe.checkout.Session.modify(
+                        session_id,
+                        metadata={**metadata, 'pdf_delivered': '1'})
+                except Exception as e:
+                    print(f"✗ Could not set pdf_delivered flag: {e}")
                 try:
                     os.remove(pdf_path)
                 except:
@@ -240,7 +248,10 @@ def generate_pdf_for_user(user_data):
     
     return output_path
 
-def send_email_with_pdf(to_email, user_data, pdf_path):
+class DuplicateDelivery(Exception):
+    pass
+
+def send_email_with_pdf(to_email, user_data, pdf_path, idempotency_key=None):
     """Send email with PDF attachment"""
     
     scenario = user_data.get('scenario', 'Survival')
@@ -313,12 +324,19 @@ The Ultimate Prepper Team
             'content': pdf_b64,
         }],
     }
+    headers = {'Authorization': f'Bearer {resend_key}',
+               'Content-Type': 'application/json'}
+    if idempotency_key:
+        headers['Idempotency-Key'] = idempotency_key
     resp = requests.post(
         'https://api.resend.com/emails',
-        headers={'Authorization': f'Bearer {resend_key}', 'Content-Type': 'application/json'},
+        headers=headers,
         json=payload,
         timeout=30,
     )
+    if resp.status_code == 409 and 'invalid_idempotent_request' in resp.text:
+        # Same purchase already emailed within Resend's 24h window.
+        raise DuplicateDelivery(resp.text[:200])
     if resp.status_code not in (200, 201):
         raise Exception(f"Resend API error {resp.status_code}: {resp.text[:500]}")
     print(f"Email sent successfully to {to_email}")
