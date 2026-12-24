@@ -113,16 +113,19 @@ def stripe_webhook():
         # Stripe retries webhooks; never email the PDF twice for one
         # purchase. The event payload is a snapshot, so re-read the
         # session to see the delivered flag set by an earlier attempt.
+        # Fail closed: if we cannot read the delivered flag, return 500
+        # so Stripe retries instead of risking a duplicate email.
         try:
             fresh = stripe.checkout.Session.retrieve(session_id)
             fresh_metadata = fresh['metadata'].to_dict() if fresh['metadata'] else {}
-        except Exception:
-            fresh_metadata = {}
+        except Exception as e:
+            print(f"✗ Webhook: cannot read session {session_id}: {e}")
+            return jsonify({'error': 'session read failed'}), 500
         if fresh_metadata.get('pdf_delivered') == '1':
             print(f"✓ Webhook: PDF already delivered for {session_id}, skipping")
             return jsonify({'status': 'success', 'duplicate': True})
 
-        metadata = session['metadata'].to_dict()
+        metadata = fresh_metadata or session['metadata'].to_dict()
         email = metadata.get('email')
         scenario = metadata.get('scenario', 'guide')
 
@@ -142,6 +145,17 @@ def stripe_webhook():
                 pdf_filename = f"ultimate_prepper_{scenario.replace(' ', '_').lower()}.pdf"
                 pdf_path = os.path.join('/tmp', pdf_filename)
                 generate_survival_pdf(user_data, pdf_path)
+                # Claim delivery BEFORE sending, and verify the write.
+                # Stripe metadata is the persistent dedupe store (Render
+                # filesystem is ephemeral; Resend idempotency is 24h).
+                # If the claim fails, 500 -> Stripe retries, no email sent.
+                claimed = stripe.checkout.Session.modify(
+                    session_id,
+                    metadata={**metadata, 'pdf_delivered': '1'})
+                claimed_metadata = claimed['metadata'].to_dict() if claimed['metadata'] else {}
+                if claimed_metadata.get('pdf_delivered') != '1':
+                    print(f"✗ Webhook: pdf_delivered claim not verified for {session_id}")
+                    return jsonify({'error': 'dedupe claim failed'}), 500
                 try:
                     send_email_with_pdf(to_email=email, user_data=user_data,
                                         pdf_path=pdf_path,
@@ -149,14 +163,17 @@ def stripe_webhook():
                 except DuplicateDelivery:
                     print(f"✓ Webhook: duplicate delivery suppressed for {session_id}")
                     return jsonify({'status': 'success', 'duplicate': True})
-                print(f"✓ Webhook: PDF generated and emailed to {email}")
-                # Mark delivered on the session so webhook retries skip.
-                try:
-                    stripe.checkout.Session.modify(
-                        session_id,
-                        metadata={**metadata, 'pdf_delivered': '1'})
-                except Exception as e:
-                    print(f"✗ Could not set pdf_delivered flag: {e}")
+                except Exception:
+                    # Send failed after claiming: release the claim so
+                    # Stripe's retry can deliver, then 500 to trigger it.
+                    try:
+                        stripe.checkout.Session.modify(
+                            session_id,
+                            metadata={**metadata, 'pdf_delivered': ''})
+                    except Exception as release_error:
+                        print(f"✗ Could not release pdf_delivered claim: {release_error}")
+                    raise
+                print(f"✓ Webhook: PDF generated and emailed to {email} session={session_id} event={event['id']}")
                 try:
                     os.remove(pdf_path)
                 except:
